@@ -1,0 +1,45 @@
+# DreamTeam4D on the Basket dataset: observe 6 s (150 frames @ 25 fps), forecast 2 s (50 frames).
+
+dataset:
+  name: basket
+  max_players: 10
+  coordinate_mode: basketball_mixed   # court-plane x/z in feet, height y in meters
+
+paths:
+  manifest_path: data/basket/list_of_shot.json
+  split_path: data/basket/split.json
+  wham_root: data/basket/motion           # <shot>/wham_output.pkl
+  gaze_root: data/basket/gaze             # <shot>/gaze_attention_features.npz
+  qc_root: data/basket/qc_window          # <shot>.json
+  universal_beta: data/basket/basket_universal_beta.npy
+  body_model_root: data/body_models       # smpl/, J_regressor_{wham,feet,h36m}.npy
+
+data:
+  batch_size: 8
+  num_workers: 8
+  window_length: 200
+  input_steps: 150
+  filter_to_qc_pass: true
+  use_universal_beta: true
+  canonicalize_side_left: true
+  random_mirror_probability: 0.5          # training only
+  court_length: 94.0
+  court_width: 50.0
+  side_threshold: 0.65
+  side_margin: 8.0
+  normalize_translation: true
+  translation_center: [47.0, 0.0, 25.0]
+  translation_scale: [100.0, 1.0, 100.0]
+
+model:
+  hidden_dim: 512
+  num_heads: 8
+  dropout: 0.1
+  pre_context_encoder_layers: 3
+  post_context_encoder_layers: 4
+  num_decoder_layers: 3
+  temporal_factor: 4
+  max_seq_len: 512
+  sigma_local_init: 1.0
+  beta_angle_init: 1.0
+  beta_distance_init: 0.1

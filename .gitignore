@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Data, body models, checkpoints and outputs are not tracked.
+data/
+checkpoints/
+outputs/
+*.pt
+*.pth
