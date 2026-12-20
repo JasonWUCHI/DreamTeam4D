@@ -1,0 +1,51 @@
+# DreamTeam4D on MultiSports basketball: observe 6 s (150 frames @ 25 fps), forecast 2 s (50 frames).
+
+dataset:
+  name: multisport
+  max_players: 10
+  coordinate_mode: basketball_mixed   # court-plane x/z in feet, height y in meters
+
+paths:
+  data_root: data/Multisport_basketball   # basketball_split.json, timestamps/, qc_timestamps/, {train,val,test}/<clip>/
+  split_filename: basketball_split.json
+  body_model_root: data/body_models
+  team_labels: data/Multisport_basketball/team_labels.json
+
+data:
+  batch_size: 7
+  num_workers: 8
+  window_length: 200
+  input_steps: 150
+  train_samples_per_video: 80             # random windows per clip per training epoch
+  val_stride: 20                          # every 20th valid start for val / test
+  filter_to_qc_pass: true
+  use_universal_beta: true
+  canonicalize_side_left: true
+  random_mirror_probability: 0.5          # training only
+  court_length: 94.0
+  court_width: 50.0
+  side_threshold: 0.65
+  side_margin: 8.0
+  normalize_translation: true
+  translation_center: [47.0, 0.0, 25.0]
+  translation_scale: [100.0, 1.0, 100.0]
+
+model:
+  hidden_dim: 512
+  num_heads: 8
+  dropout: 0.1
+  pre_context_encoder_layers: 3
+  post_context_encoder_layers: 4
+  num_decoder_layers: 3
+  temporal_factor: 4
+  max_seq_len: 512
+  sigma_local_init: 1.0
+  beta_angle_init: 1.0
+  beta_distance_init: 0.1
+  latent_dim: 32                          # decoder latent (conditional VAE)
+
+# Analyses (tools/team_*.py, tools/formation_score.py).
+analysis:
+  team_batch_size: 7
+  fps: 25
+  unit_scale: 0.3048

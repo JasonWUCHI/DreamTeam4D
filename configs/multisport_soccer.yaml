@@ -1,0 +1,44 @@
+# DreamTeam4D on MultiSports soccer: observe 6 s (150 frames @ 25 fps), forecast 2 s (50 frames).
+
+dataset:
+  name: multisport
+  max_players: 22
+  coordinate_mode: basketball_mixed       # metric conversion as for MultiSports basketball
+
+paths:
+  data_root: data/Multisport_soccer       # football_split.json, timestamps/, {train,val,test}/<clip>/
+  split_filename: football_split.json
+  body_model_root: data/body_models
+
+data:
+  batch_size: 4
+  num_workers: 8
+  window_length: 200
+  input_steps: 150
+  train_samples_per_video: 10             # random windows per clip per training epoch
+  val_stride: 20                          # every 20th valid start for val / test
+  filter_to_qc_pass: false
+  use_universal_beta: true
+  canonicalize_side_left: true
+  random_mirror_probability: 0.5          # training only
+  court_length: 105.0
+  court_width: 68.0
+  side_threshold: 0.5
+  side_margin: 5.0
+  normalize_translation: true
+  translation_center: [0.0, 0.0, 0.0]
+  translation_scale: [100.0, 1.0, 100.0]
+
+model:
+  hidden_dim: 512
+  num_heads: 8
+  dropout: 0.1
+  pre_context_encoder_layers: 3
+  post_context_encoder_layers: 4
+  num_decoder_layers: 3
+  temporal_factor: 4
+  max_seq_len: 512
+  sigma_local_init: 1.0
+  beta_angle_init: 1.0
+  beta_distance_init: 0.1
+  latent_dim: 32                          # decoder latent (conditional VAE)

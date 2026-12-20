@@ -1,4 +1,4 @@
-"""Shape and masking checks for DreamTeam4D that need no data or body model."""
+"""Shape, masking and latent checks for DreamTeam4D that need no data or body model."""
 
 import torch
 
@@ -47,3 +47,43 @@ def test_backward():
     motion, gaze, invalid = _inputs()
     model(motion, gaze, invalid_mask=invalid).square().mean().backward()
     assert model.dec_gaze_attn[0].beta_angle_raw.grad is not None
+
+
+def test_latent_prior_mean_is_deterministic_and_samples_differ():
+    model = _small_model()
+    motion, gaze, invalid = _inputs()
+    with torch.no_grad():
+        # Make the latent matter (its output layer starts near zero).
+        for layer in model.dec_cvae:
+            torch.nn.init.normal_(layer.z_decoder[-1].weight, std=0.5)
+        mean_a = model(motion, gaze, invalid_mask=invalid)
+        mean_b = model(motion, gaze, invalid_mask=invalid)
+        sample = model(motion, gaze, invalid_mask=invalid, temperature=1.0)
+    assert torch.equal(mean_a, mean_b)
+    assert not torch.allclose(mean_a, sample)
+
+
+def test_posterior_kl():
+    model = _small_model().train()
+    motion, gaze, invalid = _inputs()
+    future = torch.randn(2, 4, 4, 147)
+    out, aux = model(motion, gaze, invalid_mask=invalid, future_motion=future, return_aux=True)
+    assert out.shape == (2, 4, 4, 147)
+    assert aux["kl"].ndim == 0 and aux["kl"] >= 0
+    (out.square().mean() + aux["kl"]).backward()
+    assert model.gt_feat_proj.weight.grad is not None
+    assert model.dec_cvae[0].posterior_enc[0].weight.grad is not None
+
+
+def test_keypoint_representation():
+    model = DreamTeam4D(
+        input_steps=12, future_steps=4, hidden_dim=32, num_heads=4,
+        pre_context_encoder_layers=1, post_context_encoder_layers=1, num_decoder_layers=2,
+        pose_representation="keypoints", pose_dim=45, facing_left_joints=(1, 9), facing_right_joints=(4, 12),
+    ).eval()
+    _, gaze, invalid = _inputs()
+    motion = torch.randn(2, 4, 12, 48)   # 15 joints x 3 + translation
+    with torch.no_grad():
+        out = model(motion, gaze, invalid_mask=invalid)
+    assert out.shape == (2, 4, 4, 48)
+    assert torch.isfinite(out).all()

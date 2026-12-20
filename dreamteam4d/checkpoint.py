@@ -31,8 +31,8 @@ def clean_state_dict(state: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
     return cleaned
 
 
-def load_weights(model: torch.nn.Module, path: str | Path, strict: bool = True) -> Dict[str, Any]:
-    """Load weights into ``model``; returns the raw checkpoint payload."""
+def load_weights(model: torch.nn.Module, path: str | Path) -> Dict[str, Any]:
+    """Load weights into ``model`` (every parameter must match); returns the raw checkpoint payload."""
     payload = torch.load(Path(path).expanduser(), map_location="cpu", weights_only=False)
-    model.load_state_dict(clean_state_dict(_extract_state_dict(payload)), strict=strict)
+    model.load_state_dict(clean_state_dict(_extract_state_dict(payload)))
     return payload if isinstance(payload, dict) else {}

@@ -1,0 +1,43 @@
+# DreamTeam4D on WorldPose: observe 6 s (150 frames @ 25 fps), forecast 2 s (50 frames).
+
+dataset:
+  name: worldpose
+  max_players: 23
+  coordinate_mode: meters
+
+paths:
+  data_root: data/WorldPose               # worldpose_split.json, worldpose_poses_frame_2/<clip>/
+  body_model_root: data/body_models
+
+data:
+  batch_size: 4
+  num_workers: 4
+  window_length: 200
+  input_steps: 150
+  source_fps: 50                          # stored frame rate; windows read every 2nd frame
+  target_fps: 25
+  val_stride: 20                          # every 20th start for val / test (train: every start)
+  use_universal_beta: true
+  canonicalize_side_left: true
+  random_mirror_probability: 0.5          # training only
+  court_length: 104.9                     # pitch, centred at the origin
+  court_width: 67.9
+  side_threshold: 0.65
+  side_margin: 8.0
+  normalize_translation: true
+  translation_center: [0.0, 0.0, 0.0]
+  translation_scale: [100.0, 1.0, 100.0]
+
+model:
+  hidden_dim: 512
+  num_heads: 8
+  dropout: 0.1
+  pre_context_encoder_layers: 3
+  post_context_encoder_layers: 4
+  num_decoder_layers: 3
+  temporal_factor: 4
+  max_seq_len: 512
+  sigma_local_init: 1.0
+  beta_angle_init: 1.0
+  beta_distance_init: 0.1
+  latent_dim: 32                          # decoder latent (conditional VAE)

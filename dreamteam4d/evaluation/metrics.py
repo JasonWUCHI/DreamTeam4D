@@ -7,6 +7,9 @@ Pose metrics use SMPL forward kinematics and the 14 H36M-regressed joints:
 * ``w_mpjpe_mm``  world-frame MPJPE, no alignment (mm); captures pose and trajectory
 * ``ade_m`` / ``fde_m``  average / final root displacement error (m)
 
+Keypoint datasets (no SMPL) use the dataset's joints directly; see
+:func:`keypoint_metrics_by_scene`.
+
 Every metric is first averaged over the valid (player, frame) entries of a scene,
 then averaged over scenes.
 """
@@ -30,7 +33,7 @@ PELVIS_J14 = [2, 3]
 
 
 def translation_to_meters(values: torch.Tensor, coordinate_mode: str) -> torch.Tensor:
-    """Basket stores court-plane (x, z) in feet and height (y) in meters."""
+    """``meters``: as is. ``basketball_mixed``: ground-plane (x, z) in feet, height (y) in meters."""
     if coordinate_mode == "meters":
         return values
     if coordinate_mode == "basketball_mixed":
@@ -155,3 +158,53 @@ def displacement_metrics_by_scene(
         if finals:
             fde[i] = torch.stack(finals).mean()
     return {"ade_m": ade, "fde_m": fde}
+
+
+@torch.no_grad()
+def keypoint_metrics_by_scene(
+    pred_rel: torch.Tensor,
+    pred_trans: torch.Tensor,
+    target_rel: torch.Tensor,
+    target_trans: torch.Tensor,
+    invalid_mask: Optional[torch.Tensor],
+) -> Dict[str, torch.Tensor]:
+    """Per-scene metrics for keypoint datasets (meters in; mm / m out).
+
+    pred_rel/target_rel: ``[B, P, T, J*3]`` pelvis-relative joints; pred_trans/target_trans:
+    ``[B, P, T, 3]`` pelvis positions. MPJPE is measured on pelvis-relative joints, PA-MPJPE after
+    per-frame Procrustes alignment of those, W-MPJPE on world joints.
+    """
+    b, p, t = pred_trans.shape[:3]
+    device = pred_trans.device
+    valid = torch.ones(b, p, t, dtype=torch.bool, device=device) if invalid_mask is None else ~invalid_mask.bool()
+    flat_valid = valid.reshape(-1)
+    scene_ids = torch.arange(b, device=device)[:, None, None].expand(b, p, t).reshape(-1)[flat_valid]
+    pred_world = pred_rel.reshape(b, p, t, -1, 3) + pred_trans.unsqueeze(3)
+    target_world = target_rel.reshape(b, p, t, -1, 3) + target_trans.unsqueeze(3)
+    j = pred_world.shape[3]
+    pred_world = pred_world.reshape(-1, j, 3)[flat_valid].float()
+    target_world = target_world.reshape(-1, j, 3)[flat_valid].float()
+    pred_local = pred_world - pred_world[:, :1]
+    target_local = target_world - target_world[:, :1]
+    per_frame = (
+        torch.linalg.vector_norm(pred_local - target_local, dim=-1).mean(-1) * 1000.0,
+        torch.linalg.vector_norm(similarity_align(pred_local, target_local) - target_local, dim=-1).mean(-1) * 1000.0,
+        torch.linalg.vector_norm(pred_world - target_world, dim=-1).mean(-1) * 1000.0,
+    )
+    sums = [torch.zeros(b, device=device).scatter_add_(0, scene_ids, v) for v in per_frame]
+    counts = torch.zeros(b, device=device).scatter_add_(0, scene_ids, torch.ones_like(per_frame[0]))
+    denom = counts.clamp_min(1)
+    return {
+        "mpjpe_mm": sums[0] / denom,
+        "pa_mpjpe_mm": sums[1] / denom,
+        "w_mpjpe_mm": sums[2] / denom,
+        "num_valid_frames": counts,
+        **displacement_metrics_by_scene(pred_trans, target_trans, invalid_mask, "meters"),
+    }
+
+
+def path_length_m(trans: torch.Tensor, invalid_mask: torch.Tensor, coordinate_mode: str) -> torch.Tensor:
+    """Root path length ``[B, P]`` in meters over consecutive valid frames of ``trans [B, P, T, 3]``."""
+    step = torch.linalg.vector_norm(translation_to_meters(trans[:, :, 1:] - trans[:, :, :-1], coordinate_mode), dim=-1)
+    valid = ~invalid_mask[:, :, 1:].bool() & ~invalid_mask[:, :, :-1].bool()
+    return (step * valid).sum(dim=-1)

@@ -33,6 +33,8 @@ def parse_args() -> argparse.Namespace:
                         help="Override a config entry, e.g. --set paths.wham_root=/data/basket/motion")
     parser.add_argument("--active-player-mask", action="store_true",
                         help="Score only players with >=1 valid observed and >=1 valid future frame.")
+    parser.add_argument("--min-path-length", type=float, default=0.0, metavar="M",
+                        help="Score only players whose root travels >= M meters over the window (HiK: 1.5).")
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--num-workers", type=int, default=None)
     parser.add_argument("--max-batches", type=int, default=0, help="Debug: stop after this many batches.")
@@ -58,6 +60,7 @@ def main() -> None:
     metrics, records = evaluate(
         model, loader, cfg, device,
         active_player_mask=args.active_player_mask,
+        min_path_length=args.min_path_length,
         max_batches=args.max_batches,
         seed=args.seed,
     )
@@ -66,6 +69,7 @@ def main() -> None:
         "dataset": cfg["dataset"]["name"],
         "split": args.split,
         "active_player_mask": args.active_player_mask,
+        "min_path_length": args.min_path_length,
         "num_samples": len(records),
         "metrics": metrics,
     }

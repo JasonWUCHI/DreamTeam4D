@@ -1,0 +1,40 @@
+# DreamTeam4D on Wusi (3D keypoints, no SMPL): observe 6 s (150 frames @ 25 fps), forecast 2 s (50 frames).
+
+dataset:
+  name: wusi
+  max_players: 5
+  coordinate_mode: meters
+
+paths:
+  data_root: data/Wusi                    # split.json, Wusi/<id>.npy, {train,val,test}{,_mask,_meta}.npy
+
+data:
+  batch_size: 4
+  num_workers: 4
+  window_length: 200
+  input_steps: 150
+  train_sampling: random_crop             # or "fixed": the windows in train.npy
+  train_samples_per_sequence: 20
+  random_rotation: true                   # training only
+  random_mirror_probability: 0.5          # training only
+  normalize_translation: true
+  translation_center: [0.0, 0.0, 0.0]
+  translation_scale: [3.0, 1.0, 3.0]
+
+model:
+  hidden_dim: 512
+  num_heads: 8
+  dropout: 0.1
+  pre_context_encoder_layers: 3
+  post_context_encoder_layers: 4
+  num_decoder_layers: 3
+  temporal_factor: 4
+  max_seq_len: 512
+  sigma_local_init: 1.0
+  beta_angle_init: 1.0
+  beta_distance_init: 0.1
+  latent_dim: 32                          # decoder latent (conditional VAE)
+  pose_representation: keypoints          # 15 pelvis-relative joints instead of SMPL rotations
+  pose_dim: 45
+  facing_left_joints: [1, 9]              # left hip, left shoulder
+  facing_right_joints: [4, 12]            # right hip, right shoulder

@@ -5,6 +5,10 @@ Input  : observed per-player SMPL motion ``[B, P, T_obs, 147]``
          plus a per-player ground-plane gaze direction ``[B, P, T_obs, 2]``.
 Output : forecast motion ``[B, P, T_fut, 147]`` in the same representation.
 
+Keypoint datasets without SMPL (e.g. Wusi) use ``pose_representation="keypoints"``: the pose
+part is then ``J x 3`` root-relative joint positions (``pose_dim = 3J``) and the decoder's
+facing direction comes from left / right joint pairs instead of the root rotation.
+
 Encoder
     1. Per-player temporal self-motion encoder (separate pose / translation projections
        followed by a Transformer encoder).
@@ -19,14 +23,17 @@ Decoder
     Autoregressive Transformer decoder. Every step runs causal self-attention,
     cross-attention to the player's encoder memory, and the same local + gaze
     structured social context across players, using the positions and root
-    orientations predicted so far. A regression head predicts per-step pose and
-    translation residuals.
+    orientations predicted so far. After each layer's social context, a latent
+    variable ``z`` (conditional VAE) adds a residual update to every player's token:
+    ``z`` comes from the learned prior ``p(z | h)`` at inference and from the
+    posterior ``q(z | h, future)`` during training. A regression head predicts
+    per-step pose and translation residuals.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Optional
+from typing import Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -209,6 +216,45 @@ class GazePlayerAttention(_BiasedPlayerAttention):
         return self._attend(tokens, (bias.unsqueeze(1),), pair_invalid)
 
 
+class DecoderLatentLayer(nn.Module):
+    """Conditional-VAE residual on decoder tokens.
+
+    ``h`` -> ``h + f([z, h])`` with ``z ~ q(z | h, h_future)`` when the future token is given
+    (training) and ``z ~ p(z | h)`` otherwise, with the prior's standard deviation scaled by
+    ``temperature`` (0 = prior mean).
+    """
+
+    def __init__(self, hidden_dim: int, latent_dim: int, dropout: float = 0.1) -> None:
+        super().__init__()
+        self.posterior_enc = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(hidden_dim, latent_dim * 2),
+        )
+        self.prior_enc = nn.Linear(hidden_dim, latent_dim * 2)
+        self.z_decoder = nn.Sequential(
+            nn.Linear(latent_dim + hidden_dim, hidden_dim), nn.GELU(), nn.Dropout(dropout), nn.Linear(hidden_dim, hidden_dim),
+        )
+        nn.init.normal_(self.z_decoder[-1].weight, std=1e-3)
+        nn.init.zeros_(self.z_decoder[-1].bias)
+
+    def forward(
+        self, h: torch.Tensor, future: Optional[torch.Tensor] = None, temperature: float = 0.0
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """h, future: [N, H] -> (updated h [N, H], KL(q || p) averaged over entries)."""
+        mu_p, logvar_p = self.prior_enc(h).chunk(2, dim=-1)
+        if future is not None:
+            mu_q, logvar_q = self.posterior_enc(torch.cat([h, future], dim=-1)).chunk(2, dim=-1)
+            z = mu_q + torch.randn_like(mu_q) * (0.5 * logvar_q).exp()
+            kl = 0.5 * (
+                logvar_p - logvar_q - 1.0 + (logvar_q - logvar_p).exp() + (mu_q - mu_p).square() * (-logvar_p).exp()
+            ).mean()
+        else:
+            z = mu_p
+            if temperature > 0:
+                z = z + torch.randn_like(mu_p) * (0.5 * logvar_p).exp() * temperature
+            kl = h.new_zeros(())
+        return h + self.z_decoder(torch.cat([z, h], dim=-1)), kl
+
+
 def _pairwise_geometry(position: torch.Tensor, gaze: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """position, gaze: [N, P, 2] -> relative position [N,P,P,2], distance [N,P,P], gaze alignment [N,P,P]."""
     relative_position = position.unsqueeze(1) - position.unsqueeze(2)
@@ -239,8 +285,24 @@ class DreamTeam4D(nn.Module):
         sigma_local_init: float = 1.0,
         beta_angle_init: float = 1.0,
         beta_distance_init: float = 0.1,
+        latent_dim: int = 32,
+        pose_representation: str = "smpl",
+        pose_dim: int = POSE_DIM,
+        facing_left_joints: Sequence[int] = (),
+        facing_right_joints: Sequence[int] = (),
     ) -> None:
         super().__init__()
+        if pose_representation not in {"smpl", "keypoints"}:
+            raise ValueError(f"pose_representation must be 'smpl' or 'keypoints', got {pose_representation!r}")
+        if pose_representation == "smpl" and int(pose_dim) != POSE_DIM:
+            raise ValueError(f"SMPL poses are {POSE_DIM}-D (24 x 6D), got pose_dim={pose_dim}")
+        if pose_representation == "keypoints" and (int(pose_dim) % 3 or not facing_left_joints or not facing_right_joints):
+            raise ValueError("keypoints need pose_dim = 3 x joints and facing_left_joints / facing_right_joints")
+        self.pose_representation = pose_representation
+        self.pose_dim = int(pose_dim)
+        self.motion_dim = self.pose_dim + TRANS_DIM
+        self.facing_left_joints = tuple(int(j) for j in facing_left_joints)
+        self.facing_right_joints = tuple(int(j) for j in facing_right_joints)
         self.input_steps = int(input_steps)
         self.future_steps = int(future_steps)
         self.hidden_dim = h = int(hidden_dim)
@@ -270,16 +332,16 @@ class DreamTeam4D(nn.Module):
             )
 
         # Decoder step tokens and regression head.
-        self.frame_pose_token_proj = nn.Linear(POSE_DIM, h)
+        self.frame_pose_token_proj = nn.Linear(self.pose_dim, h)
         self.frame_trans_token_proj = nn.Linear(TRANS_DIM, h)
-        self.frame_dpose_token_proj = nn.Linear(POSE_DIM, h)
+        self.frame_dpose_token_proj = nn.Linear(self.pose_dim, h)
         self.frame_dtrans_token_proj = nn.Linear(TRANS_DIM, h)
         self.frame_token_merge = nn.Linear(h * 4, h)
         self.regressor_head = nn.Sequential(
-            nn.Linear(h + POSE_DIM * 2 + TRANS_DIM * 2, h), nn.GELU(), nn.LayerNorm(h), nn.Dropout(dropout),
+            nn.Linear(h + self.pose_dim * 2 + TRANS_DIM * 2, h), nn.GELU(), nn.LayerNorm(h), nn.Dropout(dropout),
             nn.Linear(h, h), nn.GELU(), nn.LayerNorm(h), nn.Dropout(dropout),
         )
-        self.decpose = nn.Linear(h, POSE_DIM)
+        self.decpose = nn.Linear(h, self.pose_dim)
         self.dectrans = nn.Linear(h, TRANS_DIM)
 
         # Encoder stage 2: structured social context.
@@ -303,9 +365,11 @@ class DreamTeam4D(nn.Module):
         self.dec_gaze_gate = nn.ModuleList([nn.Linear(h * 2, h) for _ in range(n_dec)])
         self.dec_fusion_mlp = nn.ModuleList([fusion_mlp() for _ in range(n_dec)])
         self.dec_fusion_norm = nn.ModuleList([nn.LayerNorm(h) for _ in range(n_dec)])
+        self.dec_cvae = nn.ModuleList([DecoderLatentLayer(h, int(latent_dim), dropout) for _ in range(n_dec)])
+        self.gt_feat_proj = nn.Linear(self.motion_dim, h)   # future motion -> token, for the posterior
 
         # Encoder stage 1: per-player self-motion encoder.
-        self.pose_proj = nn.Linear(POSE_DIM, h)
+        self.pose_proj = nn.Linear(self.pose_dim, h)
         self.trans_proj = nn.Linear(TRANS_DIM, h)
         self.frame_merge_proj = nn.Linear(h * 2, h)
         self.sep_pos_enc = SinusoidalPositionalEncoding(h, max_len=max_seq_len)
@@ -319,7 +383,8 @@ class DreamTeam4D(nn.Module):
         keys = (
             "hidden_dim", "num_heads", "dropout", "pre_context_encoder_layers",
             "post_context_encoder_layers", "num_decoder_layers", "temporal_factor",
-            "max_seq_len", "sigma_local_init", "beta_angle_init", "beta_distance_init",
+            "max_seq_len", "sigma_local_init", "beta_angle_init", "beta_distance_init", "latent_dim",
+            "pose_representation", "pose_dim", "facing_left_joints", "facing_right_joints",
         )
         return cls(input_steps=input_steps, future_steps=future_steps, **{k: model_cfg[k] for k in keys if k in model_cfg})
 
@@ -391,6 +456,14 @@ class DreamTeam4D(nn.Module):
         forward = torch.linalg.cross(col0, col1)
         return F.normalize(forward[..., [0, 2]], dim=-1)
 
+    def _pose_to_gaze(self, pose: torch.Tensor) -> torch.Tensor:
+        """Decoder pose state [N, pose_dim] -> unit ground-plane facing direction [N, 2]."""
+        if self.pose_representation == "smpl":
+            return self._rot6d_to_gaze(pose[:, :ROOT_ORIENT_DIM])
+        joints = pose.reshape(pose.shape[0], -1, 3)
+        across = joints[:, list(self.facing_left_joints)].sum(1) - joints[:, list(self.facing_right_joints)].sum(1)
+        return F.normalize(torch.stack([-across[:, 2], across[:, 0]], dim=-1), dim=-1)
+
     def _social_fusion(
         self,
         tokens: torch.Tensor,
@@ -445,7 +518,7 @@ class DreamTeam4D(nn.Module):
 
         # Stage 1: per-player temporal self-motion encoding.
         frame_tokens = self.frame_merge_proj(
-            torch.cat([self.pose_proj(motion[..., :POSE_DIM]), self.trans_proj(motion[..., POSE_DIM:])], dim=-1)
+            torch.cat([self.pose_proj(motion[..., :self.pose_dim]), self.trans_proj(motion[..., self.pose_dim:])], dim=-1)
         ).reshape(b * p, t, h)
         self_feature = self._temporal_transformer(frame_tokens, temporal_mask, self.sep_pos_enc, self.sep_feature_encoder)
         if temporal_mask is not None:
@@ -458,7 +531,7 @@ class DreamTeam4D(nn.Module):
 
         fused, attn = self._social_fusion(
             per_frame(self_feature),
-            per_frame(motion[..., [POSE_DIM, POSE_DIM + 2]]),
+            per_frame(motion[..., [self.pose_dim, self.pose_dim + 2]]),
             per_frame(gaze),
             per_frame(invalid),
             per_frame(gaze_invalid),
@@ -488,11 +561,10 @@ class DreamTeam4D(nn.Module):
     # Decoder
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _last_two_frames(motion: torch.Tensor, invalid_mask: Optional[torch.Tensor]):
+    def _last_two_frames(self, motion: torch.Tensor, invalid_mask: Optional[torch.Tensor]):
         """Decoder initial state from the last two valid observed frames of each player."""
         b, p, t, _ = motion.shape
-        flat = motion.reshape(b * p, t, MOTION_DIM)
+        flat = motion.reshape(b * p, t, self.motion_dim)
         valid = (
             torch.ones(b * p, t, dtype=torch.bool, device=motion.device)
             if invalid_mask is None
@@ -511,7 +583,7 @@ class DreamTeam4D(nn.Module):
         prev = flat[rows, safe_prev].masked_fill(~has_last.unsqueeze(-1), 0.0)
         has_delta = (has_last & has_prev).unsqueeze(-1)
         delta = (last - prev).masked_fill(~has_delta, 0.0)
-        return last[:, :POSE_DIM], last[:, POSE_DIM:], delta[:, :POSE_DIM], delta[:, POSE_DIM:]
+        return last[:, :self.pose_dim], last[:, self.pose_dim:], delta[:, :self.pose_dim], delta[:, self.pose_dim:]
 
     def _decoder_stack(
         self,
@@ -523,9 +595,14 @@ class DreamTeam4D(nn.Module):
         p: int,
         position_xz: torch.Tensor,
         gaze_xz: torch.Tensor,
-    ) -> torch.Tensor:
-        """sequence: [BP, t, H]; position_xz / gaze_xz: [B*t, P, 2]."""
+        future_tokens: Optional[torch.Tensor],
+        temperature: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """sequence: [BP, t, H]; position_xz / gaze_xz: [B*t, P, 2]; future_tokens: [B*t, P, H] or None.
+
+        Returns the updated sequence and the summed KL of the latent layers."""
         h = self.hidden_dim
+        kl = sequence.new_zeros(())
         t_len = sequence.size(1)
         if player_mask is not None:
             step_mask = player_mask.unsqueeze(1).expand(b, t_len, p).reshape(b * t_len, p)
@@ -539,17 +616,20 @@ class DreamTeam4D(nn.Module):
                 self.dec_local_attn[l], self.dec_gaze_attn[l], self.dec_local_gate[l],
                 self.dec_gaze_gate[l], self.dec_fusion_mlp[l], self.dec_fusion_norm[l],
             )
+            future = future_tokens.reshape(-1, h) if future_tokens is not None else None
+            per_step, kl_l = self.dec_cvae[l](per_step.reshape(-1, h), future, temperature)
+            kl = kl + kl_l
             sequence = per_step.reshape(b, t_len, p, h).transpose(1, 2).reshape(b * p, t_len, h)
-        return sequence
+        return sequence, kl
 
     def _teacher_force(self, step, pose, trans, dpose, dtrans, prev_pose, prev_trans):
         """Replace masked (player, step) predictions by ground truth (counterfactual rollouts)."""
         if self._tf_feat is None:
             return pose, trans, dpose, dtrans
         bp = pose.shape[0]
-        gt = self._tf_feat[:, :, step].reshape(bp, MOTION_DIM)
+        gt = self._tf_feat[:, :, step].reshape(bp, self.motion_dim)
         m = self._tf_mask[:, :, step].reshape(bp, 1)
-        gt_pose, gt_trans = gt[:, :POSE_DIM], gt[:, POSE_DIM:]
+        gt_pose, gt_trans = gt[:, :self.pose_dim], gt[:, self.pose_dim:]
         return (
             torch.where(m, gt_pose, pose),
             torch.where(m, gt_trans, trans),
@@ -557,7 +637,15 @@ class DreamTeam4D(nn.Module):
             torch.where(m, gt_trans - prev_trans, dtrans),
         )
 
-    def decode(self, motion: torch.Tensor, invalid_mask: Optional[torch.Tensor], enc: dict) -> torch.Tensor:
+    def decode(
+        self,
+        motion: torch.Tensor,
+        invalid_mask: Optional[torch.Tensor],
+        enc: dict,
+        future_motion: Optional[torch.Tensor] = None,
+        temperature: float = 0.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Roll out the forecast. Returns ``([B, P, T_fut, 147], KL)``; the KL is 0 without ``future_motion``."""
         b, p = motion.shape[:2]
         bp, h = b * p, self.hidden_dim
         c = enc["memory"].shape[2]
@@ -569,13 +657,19 @@ class DreamTeam4D(nn.Module):
         if enc["memory_invalid"] is not None:
             memory_mask = torch.cat([enc["memory_invalid"].reshape(bp, c), enc["player_mask"].reshape(bp, 1)], dim=1)
 
+        # Decoder position k is paired with the future frame it predicts (posterior input).
+        future_tokens = None
+        if future_motion is not None:
+            future_tokens = self.gt_feat_proj(future_motion.detach().reshape(bp, self.future_steps, self.motion_dim))
+        kl = motion.new_zeros(())
+
         pose, trans, dpose, dtrans = self._last_two_frames(motion, invalid_mask)
         tokens, outputs, trans_hist, gaze_hist = [], [], [], []
         for step in range(self.future_steps):
             # Position k of the decoder sequence sees the state after step k - 1
             # (position 0 = last observed frame).
             trans_hist.append(trans)
-            gaze_hist.append(self._rot6d_to_gaze(pose[:, :ROOT_ORIENT_DIM]))
+            gaze_hist.append(self._pose_to_gaze(pose))
             tokens.append(self.frame_token_merge(torch.cat([
                 self.frame_pose_token_proj(pose),
                 self.frame_trans_token_proj(trans),
@@ -586,14 +680,20 @@ class DreamTeam4D(nn.Module):
             sequence = self.frame_pos_enc(torch.stack(tokens, dim=1))
             position_xz = torch.stack(trans_hist, 1).reshape(b, p, t_len, 3).transpose(1, 2).reshape(b * t_len, p, 3)[..., [0, 2]]
             gaze_xz = torch.stack(gaze_hist, 1).reshape(b, p, t_len, 2).transpose(1, 2).reshape(b * t_len, p, 2)
+            step_future = None
+            if future_tokens is not None:
+                step_future = future_tokens[:, :t_len].reshape(b, p, t_len, h).transpose(1, 2).reshape(b * t_len, p, h)
+
+            def stack(s, x, g, f):
+                return self._decoder_stack(s, memory, memory_mask, enc["player_mask"], b, p, x, g, f, temperature)
 
             if self.training:
-                sequence = torch.utils.checkpoint.checkpoint(
-                    lambda s, x, g: self._decoder_stack(s, memory, memory_mask, enc["player_mask"], b, p, x, g),
-                    sequence, position_xz, gaze_xz, use_reentrant=False,
+                sequence, kl_step = torch.utils.checkpoint.checkpoint(
+                    stack, sequence, position_xz, gaze_xz, step_future, use_reentrant=False
                 )
             else:
-                sequence = self._decoder_stack(sequence, memory, memory_mask, enc["player_mask"], b, p, position_xz, gaze_xz)
+                sequence, kl_step = stack(sequence, position_xz, gaze_xz, step_future)
+            kl = kl + kl_step
 
             hidden = self.regressor_head(torch.cat([sequence[:, -1], pose, trans, dpose, dtrans], dim=-1))
             new_dpose, new_dtrans = self.decpose(hidden), self.dectrans(hidden)
@@ -603,7 +703,7 @@ class DreamTeam4D(nn.Module):
             outputs.append(torch.cat([new_pose, new_trans], dim=-1))
             pose, trans, dpose, dtrans = new_pose, new_trans, new_dpose, new_dtrans
 
-        return torch.stack(outputs, dim=1).reshape(b, p, self.future_steps, MOTION_DIM)
+        return torch.stack(outputs, dim=1).reshape(b, p, self.future_steps, self.motion_dim), kl
 
     # ------------------------------------------------------------------
     # Forward
@@ -617,6 +717,8 @@ class DreamTeam4D(nn.Module):
         gaze_invalid_mask: Optional[torch.Tensor] = None,
         teacher_force_motion: Optional[torch.Tensor] = None,
         teacher_force_mask: Optional[torch.Tensor] = None,
+        future_motion: Optional[torch.Tensor] = None,
+        temperature: float = 0.0,
         return_aux: bool = False,
     ):
         """Forecast group motion.
@@ -629,14 +731,19 @@ class DreamTeam4D(nn.Module):
             teacher_force_motion / teacher_force_mask: optional ``[B, P, T_fut, 147]`` and
                 ``[B, P, T_fut]``. Masked entries are replaced by the given motion during the
                 rollout, e.g. to ask how the group reacts to one player's chosen action.
-            return_aux: also return encoder attention maps.
+            future_motion: ground-truth future ``[B, P, T_fut, 147]`` (training): the latent is drawn
+                from the posterior and ``aux["kl"]`` holds the KL to the prior.
+            temperature: without ``future_motion``, the latent is the prior mean (0, default)
+                or a prior sample with its standard deviation scaled by ``temperature``
+                (1 = sample from the prior). Call repeatedly for several futures.
+            return_aux: also return an aux dict with the encoder attention maps and ``kl``.
 
         Returns:
-            Forecast ``[B, P, T_fut, 147]`` (and an aux dict when ``return_aux``).
+            Forecast ``[B, P, T_fut, 147]`` (and the aux dict when ``return_aux``).
         """
         b, p, t, d = motion.shape
-        if (t, d) != (self.input_steps, MOTION_DIM):
-            raise ValueError(f"Expected motion [B,P,{self.input_steps},{MOTION_DIM}], got {tuple(motion.shape)}")
+        if (t, d) != (self.input_steps, self.motion_dim):
+            raise ValueError(f"Expected motion [B,P,{self.input_steps},{self.motion_dim}], got {tuple(motion.shape)}")
         if gaze_direction.shape != (b, p, t, GAZE_DIM):
             raise ValueError(f"Expected gaze_direction {(b, p, t, GAZE_DIM)}, got {tuple(gaze_direction.shape)}")
         if (teacher_force_motion is None) != (teacher_force_mask is None):
@@ -646,9 +753,11 @@ class DreamTeam4D(nn.Module):
         self._tf_feat = teacher_force_motion
         self._tf_mask = teacher_force_mask.bool() if teacher_force_mask is not None else None
         try:
-            prediction = self.decode(motion, invalid_mask, enc)
+            prediction, kl = self.decode(motion, invalid_mask, enc, future_motion, temperature)
         finally:
             self._tf_feat = self._tf_mask = None
         if return_aux:
-            return prediction, {k: v for k, v in enc.items() if k.startswith("encoder_")}
+            aux = {k: v for k, v in enc.items() if k.startswith("encoder_")}
+            aux["kl"] = kl
+            return prediction, aux
         return prediction

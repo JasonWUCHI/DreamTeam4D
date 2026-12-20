@@ -6,20 +6,15 @@ dataset:
   coordinate_mode: basketball_mixed   # court-plane x/z in feet, height y in meters
 
 paths:
-  manifest_path: data/basket/list_of_shot.json
-  split_path: data/basket/split.json
-  wham_root: data/basket/motion           # <shot>/wham_output.pkl
-  gaze_root: data/basket/gaze             # <shot>/gaze_attention_features.npz
-  qc_root: data/basket/qc_window          # <shot>.json
-  universal_beta: data/basket/basket_universal_beta.npy
+  data_root: data/Basket                  # split.json, list_of_shot.json, {train,val,test}/<shot>/
   body_model_root: data/body_models       # smpl/, J_regressor_{wham,feet,h36m}.npy
+  team_labels: data/Basket/team_labels.json
 
 data:
   batch_size: 8
   num_workers: 8
   window_length: 200
   input_steps: 150
-  filter_to_qc_pass: true
   use_universal_beta: true
   canonicalize_side_left: true
   random_mirror_probability: 0.5          # training only
@@ -43,3 +38,14 @@ model:
   sigma_local_init: 1.0
   beta_angle_init: 1.0
   beta_distance_init: 0.1
+  latent_dim: 32                          # decoder latent (conditional VAE)
+
+# Analyses (tools/team_*.py, tools/skill_*.py, tools/formation_score.py).
+analysis:
+  team_batch_size: 4
+  skill_split: data/Basket/skill/classifier_split.json            # classifier / probe train, val, test
+  skill_forecaster_splits:                                        # one forecaster per league
+    NBA: data/Basket/skill/forecaster_nba_split.json
+    NCAA: data/Basket/skill/forecaster_ncaa_split.json
+  fps: 25
+  unit_scale: 0.3048                      # court-plane feet -> meters for the formation scores
